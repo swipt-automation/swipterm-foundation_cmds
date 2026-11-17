@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: Copyright (c) 2026 Torrekie
+# SPDX-License-Identifier: BSD-2-Clause
 
 set -eu
 

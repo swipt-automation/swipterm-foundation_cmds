@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 Torrekie
+SPDX-License-Identifier: BSD-2-Clause
+-->
+
 # foundation_cmds
 Function-to-function identical implementation of missing `pl`, `plutil` and `defaults` for non-macOS.
 
@@ -16,3 +21,7 @@ Minimal target has not been tested yet, but should at least supporting Darwin 19
 ### `/usr/libexec/PlistBuddy`?
 
 See [PlistBuddy](https://github.com/Remorix/PlistBuddy)
+
+### Licensing
+
+See [LICENSING.md](LICENSING.md) for the license terms and the files they cover.
