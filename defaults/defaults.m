@@ -4,6 +4,9 @@
 
 #include <stdarg.h>
 #include <stdio.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <stdlib.h>
 
 @interface NSString ()
@@ -15,26 +18,14 @@
 + (NSDate *)dateWithNaturalLanguageString:(NSString *)string;
 @end
 
-extern void _CFPrefSetInvalidPropertyListDeletionEnabled(Boolean enabled);
-extern CFDictionaryRef _CFPreferencesCopyApplicationMap(CFStringRef user, CFStringRef host);
-extern void _CFPreferencesFlushCachesForIdentifier(CFStringRef domain, CFStringRef user);
-extern void _CFPrefsSetSynchronizeIsSynchronous(Boolean synchronous);
-extern void _CFPrefsSynchronizeForProcessTermination(void);
-extern CFStringRef _CFXPreferencesGetByHostIdentifierString(void);
-
-#if TARGET_OS_OSX
-#define DEFAULTS_INLINE_NORETURN static inline __attribute__((always_inline, noreturn))
-#define DEFAULTS_SPLIT_HELPER static inline __attribute__((always_inline))
-#else
 #define DEFAULTS_INLINE_NORETURN __attribute__((noreturn))
 #define DEFAULTS_SPLIT_HELPER
-#endif
 
 static const char DefaultsUsageText[] =
     "Command line interface to a user's defaults.\n"
     "Syntax:\n"
     "\n"
-    "'defaults' [-currentHost | -host <hostname>] followed by one of the following:\n"
+    "'defaults' [-verbose] [-currentHost | -host <hostname>] followed by one of the following:\n"
     "\n"
     "  read                                 shows all defaults\n"
     "  read <domain>                        shows defaults for given domain\n"
@@ -49,6 +40,7 @@ static const char DefaultsUsageText[] =
     "\n"
     "  delete <domain>                      deletes domain\n"
     "  delete <domain> <key>                deletes key in domain\n"
+    "  delete-all <domain> [key]            deletes domain or key in this container\n"
     "\n"
     "  import <domain> <path to plist>      writes the plist at path to domain\n"
     "  import <domain> -                    writes a plist from stdin to domain\n"
@@ -91,23 +83,47 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
 BOOL DefaultsHandleImport(CFStringRef host, CFTypeRef domain, CFStringRef user, NSArray *arguments, NSUInteger cursor);
 void DefaultsHandleExport(CFStringRef host, CFTypeRef domain, CFStringRef user, NSArray *arguments, NSUInteger cursor) __attribute__((noreturn));
 BOOL DefaultsObjectContainsString(id object, NSString *needle);
-NSArray *DefaultsCopyDomainSearchList(CFTypeRef domain, CFStringRef user, CFStringRef host, BOOL filterByExistingPath);
 id DefaultsParsePropertyListValue(NSString *value);
-BOOL DefaultsSynchronizeDomain(CFStringRef domain, CFStringRef user, CFStringRef host);
+static void DefaultsSet(CFStringRef domain, CFStringRef user, CFStringRef host, NSDictionary *values, NSArray *removed);
 id DefaultsParseValueArguments(NSArray *arguments, NSUInteger *cursor, BOOL allowCompositeTypes, BOOL *didUseAddOperation);
 
 void DefaultsPrint(NSString *format, ...) {
     va_list arguments;
     NSString *string;
-    NSData *data;
 
     va_start(arguments, format);
     string = [[NSString alloc] initWithFormat:format arguments:arguments];
     va_end(arguments);
 
-    data = [string dataUsingEncoding:NSNonLossyASCIIStringEncoding allowLossyConversion:YES];
-    if (data != nil) {
-        fprintf(stdout, "%.*s", (int)data.length, (const char *)data.bytes);
+    fputs(string.UTF8String, stdout);
+}
+
+static void DefaultsError(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    fprintf(stderr, "Error: %s\n", [message stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet].UTF8String);
+}
+
+static BOOL DefaultsExists(CFStringRef domain, CFStringRef user, CFStringRef host) {
+    NSString *name = (__bridge NSString *)domain;
+    if ([name hasPrefix:@"/"]) {
+        NSString *path = [name hasSuffix:@".plist"] ? name : [name stringByAppendingString:@".plist"];
+        return [NSFileManager.defaultManager fileExistsAtPath:path];
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    NSArray *domains = CFBridgingRelease(CFPreferencesCopyApplicationList(user, host));
+#pragma clang diagnostic pop
+    return [domains containsObject:name];
+}
+
+static void DefaultsMissing(CFStringRef domain, CFStringRef user, CFStringRef host, NSString *key) {
+    if (key && DefaultsExists(domain, user, host)) {
+        DefaultsError(@"Could not find key '%@' in domain '%@'.", key, domain);
+    } else {
+        DefaultsError(@"Domain '%@' not found.", domain);
     }
 }
 
@@ -181,20 +197,20 @@ CFStringRef DefaultsCopyDomainFromArguments(NSArray *arguments, NSUInteger *curs
     }
 
     if (applicationPath == nil) {
-        NSLog(@"Couldn't find an application named \"%@\"; defaults unchanged", applicationName);
+        DefaultsError(@"Couldn't find an application named \"%@\"; defaults unchanged", applicationName);
         exit(1);
     }
 
     bundleURL = CFURLCreateWithFileSystemPath(NULL, (__bridge CFStringRef)applicationPath, kCFURLPOSIXPathStyle, true);
     if (bundleURL == NULL) {
-        NSLog(@"Couldn't open application %@; defaults unchanged", applicationPath);
+        DefaultsError(@"Couldn't open application %@; defaults unchanged", applicationPath);
         exit(1);
     }
 
     bundle = CFBundleCreate(NULL, bundleURL);
     CFRelease(bundleURL);
     if (bundle == NULL) {
-        NSLog(@"Couldn't open application %@; defaults unchanged", applicationPath);
+        DefaultsError(@"Couldn't open application %@; defaults unchanged", applicationPath);
         exit(1);
     }
 
@@ -210,7 +226,7 @@ CFStringRef DefaultsCopyDomainFromArguments(NSArray *arguments, NSUInteger *curs
 
     CFRelease(bundle);
     if (domain == nil) {
-        NSLog(@"Can't determine domain name for application %@; defaults unchanged", applicationPath);
+        DefaultsError(@"Can't determine domain name for application %@; defaults unchanged", applicationPath);
         exit(1);
     }
 
@@ -282,14 +298,10 @@ void DefaultsHandleFind(CFStringRef host, NSArray *arguments, NSUInteger cursor)
 
     searchString = [arguments objectAtIndex:cursor];
     foundCount = 0;
-#if TARGET_OS_OSX
-    applications = CFBridgingRelease(_CFPreferencesCopyApplicationMap(kCFPreferencesCurrentUser, host));
-#else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     applications = CFBridgingRelease(CFPreferencesCopyApplicationList(kCFPreferencesCurrentUser, host));
 #pragma clang diagnostic pop
-#endif
 
     for (NSString *domainName in applications) {
         BOOL isGlobalDomain;
@@ -299,15 +311,7 @@ void DefaultsHandleFind(CFStringRef host, NSArray *arguments, NSUInteger cursor)
         NSMutableDictionary *matchingEntries;
 
         isGlobalDomain = [domainName isEqualToString:(__bridge id)kCFPreferencesAnyApplication];
-#if TARGET_OS_OSX
-        if (isGlobalDomain) {
-            searchDomain = kCFPreferencesAnyApplication;
-        } else {
-            searchDomain = (__bridge CFStringRef)[[[[(NSDictionary *)applications objectForKey:domainName] objectAtIndex:0] URLByAppendingPathComponent:domainName] path];
-        }
-#else
         searchDomain = (__bridge CFStringRef)domainName;
-#endif
         values = CFPreferencesCopyMultiple(NULL, searchDomain, kCFPreferencesCurrentUser, host);
         keys = [((__bridge NSDictionary *)values).allKeys sortedArrayUsingSelector:@selector(compare:)];
         matchingEntries = nil;
@@ -327,17 +331,10 @@ void DefaultsHandleFind(CFStringRef host, NSArray *arguments, NSUInteger cursor)
             NSString *displayDomain;
 
             displayDomain = isGlobalDomain ? @"Apple Global Domain" : domainName;
-#if TARGET_OS_OSX
-            DefaultsPrint(@"Found %lu keys in domain '%@': %@\n",
-                          (unsigned long)matchingEntries.count,
-                          displayDomain,
-                          matchingEntries.description);
-#else
             DefaultsPrint(@"Found %ld keys in domain '%@': %@\n",
                           (long)matchingEntries.count,
                           displayDomain,
                           matchingEntries.description);
-#endif
             foundCount += 1;
         }
         if (values != NULL) {
@@ -346,7 +343,7 @@ void DefaultsHandleFind(CFStringRef host, NSArray *arguments, NSUInteger cursor)
     }
 
     if (foundCount == 0) {
-        NSLog(@"No domain, key, nor value containing '%@'", searchString);
+        DefaultsError(@"No domain, key, nor value containing '%@'", searchString);
     }
     exit(0);
 }
@@ -362,19 +359,10 @@ void DefaultsHandleDomains(CFStringRef host) {
     NSArray *domains;
     NSUInteger globalDomainIndex;
 
-#if TARGET_OS_OSX
-    {
-        NSDictionary *applicationMap;
-
-        applicationMap = CFBridgingRelease(_CFPreferencesCopyApplicationMap(kCFPreferencesCurrentUser, host));
-        domains = applicationMap.allKeys;
-    }
-#else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     domains = CFBridgingRelease(CFPreferencesCopyApplicationList(kCFPreferencesCurrentUser, host));
 #pragma clang diagnostic pop
-#endif
 
     globalDomainIndex = [domains indexOfObject:(__bridge id)kCFPreferencesAnyApplication];
     if (globalDomainIndex != NSNotFound) {
@@ -395,25 +383,17 @@ void DefaultsHandleReadAll(CFStringRef host) {
     NSMutableDictionary *result;
 
     result = [NSMutableDictionary new];
-#if TARGET_OS_OSX
-    applications = CFBridgingRelease(_CFPreferencesCopyApplicationMap(kCFPreferencesCurrentUser, host));
-#else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     applications = CFBridgingRelease(CFPreferencesCopyApplicationList(kCFPreferencesCurrentUser, host));
 #pragma clang diagnostic pop
-#endif
 
     for (NSString *domainName in applications) {
         CFStringRef searchDomain;
         CFDictionaryRef values;
         NSString *displayDomain;
 
-#if TARGET_OS_OSX
-        searchDomain = (__bridge CFStringRef)[[[[(NSDictionary *)applications objectForKey:domainName] objectAtIndex:0] URLByAppendingPathComponent:domainName] path];
-#else
         searchDomain = (__bridge CFStringRef)domainName;
-#endif
         values = CFPreferencesCopyMultiple(NULL, searchDomain, kCFPreferencesCurrentUser, host);
         if (values != NULL) {
             displayDomain = [domainName isEqual:(__bridge id)kCFPreferencesAnyApplication] ? @"Apple Global Domain" : domainName;
@@ -431,23 +411,16 @@ void DefaultsHandleRead(CFStringRef host, CFTypeRef domain, CFStringRef user, NS
     CFStringRef resolvedDomain;
     CFPropertyListRef value;
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
 
     if (arguments.count == cursor) {
         value = CFPreferencesCopyMultiple(NULL, resolvedDomain, user, host);
-        if (value == NULL || !((__bridge NSDictionary *)value).count) {
-            NSString *displayDomain;
-
-            displayDomain = [(__bridge NSString *)resolvedDomain isEqual:(__bridge id)kCFPreferencesAnyApplication] ? @"Apple Global Domain" : (__bridge NSString *)resolvedDomain;
-            NSLog(@"\nDomain %@ does not exist\n", displayDomain);
+        if (!((__bridge NSDictionary *)value).count && !DefaultsExists(resolvedDomain, user, host)) {
+            DefaultsMissing(resolvedDomain, user, host, nil);
             exit(1);
         }
     } else {
@@ -456,7 +429,7 @@ void DefaultsHandleRead(CFStringRef host, CFTypeRef domain, CFStringRef user, NS
         key = [arguments objectAtIndex:cursor];
         value = CFPreferencesCopyValue((__bridge CFStringRef)key, resolvedDomain, user, host);
         if (value == NULL) {
-            NSLog(@"\nThe domain/default pair of (%@, %@) does not exist\n", resolvedDomain, key);
+            DefaultsMissing(resolvedDomain, user, host, key);
             exit(1);
         }
     }
@@ -471,15 +444,11 @@ void DefaultsHandleReadType(CFStringRef host, CFTypeRef domain, CFStringRef user
     CFPropertyListRef value;
     CFTypeID valueType;
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
     if (arguments.count == cursor) {
         DefaultsPrintUsageAndExit();
     }
@@ -487,7 +456,7 @@ void DefaultsHandleReadType(CFStringRef host, CFTypeRef domain, CFStringRef user
     key = [arguments objectAtIndex:cursor];
     value = CFPreferencesCopyValue((__bridge CFStringRef)key, resolvedDomain, user, host);
     if (value == NULL) {
-        NSLog(@"\nThe domain/default pair of (%@, %@) does not exist\n", resolvedDomain, key);
+        DefaultsMissing(resolvedDomain, user, host, key);
         exit(1);
     }
 
@@ -512,7 +481,7 @@ void DefaultsHandleReadType(CFStringRef host, CFTypeRef domain, CFStringRef user
     } else if (valueType == CFDictionaryGetTypeID()) {
         DefaultsPrint(@"dictionary\n");
     } else {
-        NSLog(@"Found a value that is not of a known property list type");
+        DefaultsError(@"Found a value that is not of a known property list type");
         exit(1);
     }
 
@@ -527,17 +496,12 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
     id propertyList;
     BOOL didUseAddOperation;
     id existingValue;
-    CFStringRef writeDomain;
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
     argumentCount = arguments.count;
     if (argumentCount == cursor) {
         DefaultsPrintUsageAndExit();
@@ -559,12 +523,11 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
             } else {
                 keysToRemove = nil;
             }
-            CFPreferencesSetMultiple((__bridge CFDictionaryRef)propertyList, (__bridge CFArrayRef)keysToRemove, resolvedDomain, user, host);
-            DefaultsSynchronizeDomain(resolvedDomain, user, host);
+            DefaultsSet(resolvedDomain, user, host, propertyList, keysToRemove);
             exit(0);
         }
 
-        NSLog(@"\nRep argument is not a dictionary\nDefaults have not been changed.\n");
+        DefaultsError(@"\nRep argument is not a dictionary\nDefaults have not been changed.\n");
         exit(1);
     }
 
@@ -572,7 +535,7 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
     valueCursor = cursor + 1;
     propertyList = DefaultsParseValueArguments(arguments, &valueCursor, YES, &didUseAddOperation);
     if (valueCursor < argumentCount) {
-        NSLog(@"Unexpected argument %@; leaving defaults unchanged.", [arguments objectAtIndex:valueCursor]);
+        DefaultsError(@"Unexpected argument %@; leaving defaults unchanged.", [arguments objectAtIndex:valueCursor]);
         exit(1);
     }
 
@@ -581,7 +544,7 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
         if ([propertyList isKindOfClass:[NSArray class]]) {
             if (existingValue != nil) {
                 if (![existingValue isKindOfClass:[NSArray class]]) {
-                    NSLog(@"Value for key %@ is not an array; cannot append.  Leaving defaults unchanged.", key);
+                    DefaultsError(@"Value for key %@ is not an array; cannot append.  Leaving defaults unchanged.", key);
                     exit(1);
                 }
                 propertyList = [existingValue arrayByAddingObjectsFromArray:propertyList];
@@ -590,7 +553,7 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
             NSMutableDictionary *dictionaryValue;
 
             if (![existingValue isKindOfClass:[NSDictionary class]]) {
-                NSLog(@"Value for key %@ is not a dictionary; cannot append.  Leaving defaults unchanged.", key);
+                DefaultsError(@"Value for key %@ is not a dictionary; cannot append.  Leaving defaults unchanged.", key);
                 exit(1);
             }
             dictionaryValue = [existingValue mutableCopy];
@@ -599,17 +562,8 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
         }
     }
 
-    CFPreferencesSetValue((__bridge CFStringRef)key, (__bridge CFPropertyListRef)propertyList, resolvedDomain, user, host);
-    if (DefaultsSynchronizeDomain(resolvedDomain, user, host)) {
-        exit(0);
-    }
-
-    writeDomain = resolvedDomain;
-    if ([(__bridge NSString *)resolvedDomain isEqual:(__bridge id)kCFPreferencesAnyApplication]) {
-        writeDomain = CFSTR("Apple Global Domain");
-    }
-    NSLog(@"Could not write domain %@; exiting", writeDomain);
-    exit(1);
+    DefaultsSet(resolvedDomain, user, host, @{key: propertyList}, nil);
+    exit(0);
 }
 
 void DefaultsHandleRename(CFStringRef host, CFTypeRef domain, CFStringRef user, NSArray *arguments, NSUInteger cursor) {
@@ -619,15 +573,11 @@ void DefaultsHandleRename(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     CFPropertyListRef value;
     CFStringRef writeDomain;
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
     if (arguments.count != cursor + 2) {
         DefaultsPrintUsageAndExit();
     }
@@ -636,23 +586,16 @@ void DefaultsHandleRename(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     newKey = [arguments objectAtIndex:cursor + 1];
     value = CFPreferencesCopyValue((__bridge CFStringRef)oldKey, resolvedDomain, user, host);
     if (value != NULL) {
-        CFPreferencesSetValue((__bridge CFStringRef)newKey, value, resolvedDomain, user, host);
-        CFPreferencesSetValue((__bridge CFStringRef)oldKey, NULL, resolvedDomain, user, host);
-        if (DefaultsSynchronizeDomain(resolvedDomain, user, host)) {
-            exit(0);
-        }
-
-        writeDomain = resolvedDomain;
-        if ([(__bridge NSString *)resolvedDomain isEqual:(__bridge id)kCFPreferencesAnyApplication]) {
-            writeDomain = CFSTR("Apple Global Domain");
-        }
-        NSLog(@"Failed to write domain %@", writeDomain);
+        id object = CFBridgingRelease(value);
+        NSDictionary *set = [oldKey isEqual:newKey] ? nil : @{newKey: object};
+        DefaultsSet(resolvedDomain, user, host, set, @[oldKey]);
+        exit(0);
     } else {
         writeDomain = resolvedDomain;
         if ([(__bridge NSString *)resolvedDomain isEqual:(__bridge id)kCFPreferencesAnyApplication]) {
             writeDomain = CFSTR("Apple Global Domain");
         }
-        NSLog(@"Key %@ does not exist in domain %@; leaving defaults unchanged", oldKey, writeDomain);
+        DefaultsError(@"Key %@ does not exist in domain %@; leaving defaults unchanged", oldKey, writeDomain);
     }
 
     exit(1);
@@ -662,30 +605,22 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     NSArray *searchList;
     BOOL changed;
     NSString *key;
-#if !TARGET_OS_OSX
     CFTypeRef searchDomain;
-#endif
 
     if (arguments.count == cursor) {
-#if TARGET_OS_OSX
-        searchList = DefaultsCopyDomainSearchList(domain, user, host, NO);
-#else
         searchDomain = domain;
         if ([(__bridge NSString *)searchDomain hasPrefix:@"/"]) {
             searchDomain = (__bridge CFTypeRef)[(__bridge NSString *)searchDomain stringByResolvingSymlinksInPath];
         }
         searchList = [NSArray arrayWithObject:(__bridge id)searchDomain];
-#endif
         changed = NO;
         for (NSString *resolvedDomain in searchList) {
             CFArrayRef keys;
 
             keys = CFPreferencesCopyKeyList((__bridge CFStringRef)resolvedDomain, user, host);
             if (keys != NULL) {
-                CFPreferencesSetMultiple(NULL, keys, (__bridge CFStringRef)resolvedDomain, user, host);
-                if (DefaultsSynchronizeDomain((__bridge CFStringRef)resolvedDomain, user, host)) {
-                    changed = YES;
-                }
+                DefaultsSet((__bridge CFStringRef)resolvedDomain, user, host, nil, CFBridgingRelease(keys));
+                changed = YES;
             }
         }
         if (changed) {
@@ -697,15 +632,11 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
         }
 
         key = [arguments objectAtIndex:cursor];
-#if TARGET_OS_OSX
-        searchList = DefaultsCopyDomainSearchList(domain, user, host, NO);
-#else
         searchDomain = domain;
         if ([(__bridge NSString *)searchDomain hasPrefix:@"/"]) {
             searchDomain = (__bridge CFTypeRef)[(__bridge NSString *)searchDomain stringByResolvingSymlinksInPath];
         }
         searchList = [NSArray arrayWithObject:(__bridge id)searchDomain];
-#endif
         changed = NO;
         for (NSString *resolvedDomain in searchList) {
             CFPropertyListRef value;
@@ -713,10 +644,8 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
             value = CFPreferencesCopyValue((__bridge CFStringRef)key, (__bridge CFStringRef)resolvedDomain, user, host);
             if (value != NULL) {
                 CFRelease(value);
-                CFPreferencesSetValue((__bridge CFStringRef)key, NULL, (__bridge CFStringRef)resolvedDomain, user, host);
-                if (DefaultsSynchronizeDomain((__bridge CFStringRef)resolvedDomain, user, host)) {
-                    changed = YES;
-                }
+                DefaultsSet((__bridge CFStringRef)resolvedDomain, user, host, nil, @[key]);
+                changed = YES;
             }
         }
         if (changed) {
@@ -724,7 +653,8 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
         }
     }
 
-    NSLog(@"\nDomain (%@) not found.\nDefaults have not been changed.\n", (__bridge id)domain);
+    DefaultsMissing(domain, user, host, arguments.count == cursor ? nil : key);
+    fputs("Defaults have not been changed.\n", stderr);
     exit(1);
 }
 
@@ -736,7 +666,7 @@ BOOL DefaultsHandleImport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     CFStringRef resolvedDomain;
 
     if (arguments.count == cursor) {
-        NSLog(@"\nNeed a path to read from");
+        DefaultsError(@"\nNeed a path to read from");
         exit(1);
     }
 
@@ -744,37 +674,34 @@ BOOL DefaultsHandleImport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     if ([[path stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]] isEqualToString:@"-"]) {
         data = [[NSFileHandle fileHandleWithStandardInput] readDataToEndOfFile];
     } else {
-        data = [NSData dataWithContentsOfFile:path];
+        int fd = open(path.fileSystemRepresentation, O_RDONLY);
+        data = fd < 0 ? nil : [[[NSFileHandle alloc] initWithFileDescriptor:fd closeOnDealloc:YES] readDataToEndOfFile];
     }
 
     if (data == nil) {
-        NSLog(@"Could not read data from %@", path);
+        DefaultsError(@"Could not read data from %@", path);
         exit(1);
     }
 
     error = nil;
     propertyList = [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:&error];
     if (propertyList == nil) {
-        NSLog(@"Could not parse property list from %@ due to %@", path, error);
+        DefaultsError(@"Could not parse property list from %@ due to %@", path, error);
         exit(1);
     }
 
     if (![propertyList isKindOfClass:[NSDictionary class]]) {
-        NSLog(@"Property list %@ was not a dictionary\nDefaults have not been changed.\n", propertyList);
+        DefaultsError(@"Property list %@ was not a dictionary\nDefaults have not been changed.\n", propertyList);
         exit(1);
     }
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
-    CFPreferencesSetMultiple((__bridge CFDictionaryRef)propertyList, NULL, resolvedDomain, user, host);
-    return DefaultsSynchronizeDomain(resolvedDomain, user, host);
+    DefaultsSet(resolvedDomain, user, host, propertyList, nil);
+    return YES;
 }
 
 void DefaultsHandleExport(CFStringRef host, CFTypeRef domain, CFStringRef user, NSArray *arguments, NSUInteger cursor) {
@@ -784,17 +711,13 @@ void DefaultsHandleExport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     NSError *error;
     NSData *data;
 
-#if TARGET_OS_OSX
-    resolvedDomain = (__bridge CFStringRef)[DefaultsCopyDomainSearchList(domain, user, host, YES) objectAtIndex:0];
-#else
     domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
     if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
         domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
     }
     resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
-#endif
     if (arguments.count == cursor) {
-        NSLog(@"\nNeed a path to write to");
+        DefaultsError(@"\nNeed a path to write to");
         exit(1);
     }
 
@@ -812,16 +735,38 @@ void DefaultsHandleExport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
                                                            error:&error];
         if (data != nil) {
             if (path != nil) {
-                [data writeToFile:path atomically:YES];
+                const char *destination = path.fileSystemRepresentation;
+                char *temporary;
+                if (asprintf(&temporary, "%s.XXXXXX", destination) < 0) exit(1);
+                int fd = mkstemp(temporary);
+                if (fd < 0) {
+                    DefaultsError(@"Could not create file for %@: %s", path, strerror(errno));
+                    exit(1);
+                }
+                struct stat st;
+                mode_t mask = umask(077);
+                umask(mask);
+                mode_t mode = lstat(destination, &st) == 0 ? st.st_mode & 0777 : 0666 & ~mask;
+                ssize_t count = write(fd, data.bytes, data.length);
+                int failure = count < 0 ? errno : count != (ssize_t)data.length ? EIO : 0;
+                if (!failure && fchmod(fd, mode)) failure = errno;
+                if (close(fd) && !failure) failure = errno;
+                if (!failure && rename(temporary, destination)) failure = errno;
+                if (failure) {
+                    unlink(temporary);
+                    DefaultsError(@"Could not export domain %@ to %@: %s", resolvedDomain, path, strerror(failure));
+                    exit(1);
+                }
+                free(temporary);
             } else {
                 [[NSFileHandle fileHandleWithStandardOutput] writeData:data];
             }
             exit(0);
         }
 
-        NSLog(@"Could not export domain %@ to %@ due to %@", resolvedDomain, path, error);
+        DefaultsError(@"Could not export domain %@ to %@ due to %@", resolvedDomain, path, error);
     } else {
-        NSLog(@"\nThe domain %@ does not exist\n", resolvedDomain);
+        DefaultsError(@"\nThe domain %@ does not exist\n", resolvedDomain);
     }
 
     exit(1);
@@ -857,45 +802,6 @@ BOOL DefaultsObjectContainsString(id object, NSString *needle) {
     return NO;
 }
 
-NSArray *DefaultsCopyDomainSearchList(CFTypeRef domain, CFStringRef user, CFStringRef host, BOOL filterByExistingPath) {
-    NSDictionary *applicationMap;
-    id domainEntries;
-    NSMutableArray *searchList;
-
-    if (CFEqual(kCFPreferencesAnyApplication, domain)) {
-        return [NSArray arrayWithObject:(__bridge id)domain];
-    }
-
-    applicationMap = CFBridgingRelease(_CFPreferencesCopyApplicationMap(user, host));
-    searchList = [NSMutableArray array];
-    if (applicationMap != nil) {
-        domainEntries = [applicationMap objectForKey:(__bridge id)domain];
-        if (domainEntries != nil) {
-            if (filterByExistingPath) {
-                for (id entry in domainEntries) {
-                    NSString *path;
-
-                    path = ((NSURL *)entry).path;
-                    if ([path rangeOfString:(__bridge NSString *)domain].location != NSNotFound) {
-                        [searchList addObject:[path stringByAppendingPathComponent:(__bridge NSString *)domain]];
-                    }
-                }
-                if (!searchList.count) {
-                    [searchList addObject:(__bridge id)domain];
-                }
-            } else {
-                for (id entry in domainEntries) {
-                    [searchList addObject:[((NSURL *)entry).path stringByAppendingPathComponent:(__bridge NSString *)domain]];
-                }
-            }
-            return searchList;
-        }
-    }
-
-    [searchList addObject:(__bridge id)domain];
-    return searchList;
-}
-
 id DefaultsParsePropertyListValue(NSString *value) {
     id propertyList;
 
@@ -911,22 +817,38 @@ id DefaultsParsePropertyListValue(NSString *value) {
         value = [NSString stringWithFormat:@"\"%@\"", value];
     }
 
-    propertyList = [value propertyList];
+    @try {
+        propertyList = [value propertyList];
+    } @catch (NSException *exception) {
+        propertyList = nil;
+    }
     if (propertyList == nil) {
-        NSLog(@"Could not parse: %@.  Try single-quoting it.", value);
+        DefaultsError(@"Could not parse: %@.  Try single-quoting it.", value);
         exit(1);
     }
 
     return propertyList;
 }
 
-BOOL DefaultsSynchronizeDomain(CFStringRef domain, CFStringRef user, CFStringRef host) {
-    BOOL synchronized;
-
-    synchronized = CFPreferencesSynchronize(domain, user, host) != 0;
-    _CFPrefsSynchronizeForProcessTermination();
-    _CFPreferencesFlushCachesForIdentifier(domain, user);
-    return synchronized;
+static void DefaultsSet(CFStringRef domain, CFStringRef user, CFStringRef host, NSDictionary *values, NSArray *removed) {
+    CFPreferencesSetMultiple((__bridge CFDictionaryRef)values, (__bridge CFArrayRef)removed, domain, user, host);
+    NSDictionary *saved = CFBridgingRelease(CFPreferencesCopyMultiple(NULL, domain, user, host));
+    if (!saved.count && !DefaultsExists(domain, user, host)) {
+        DefaultsError(@"Could not write domain %@; exiting", domain);
+        exit(1);
+    }
+    for (NSString *key in values) {
+        if (![saved[key] isEqual:values[key]]) {
+            DefaultsError(@"Could not write domain %@; exiting", domain);
+            exit(1);
+        }
+    }
+    for (NSString *key in removed) {
+        if (saved[key]) {
+            DefaultsError(@"Could not delete key %@ in domain %@", key, domain);
+            exit(1);
+        }
+    }
 }
 
 id DefaultsParseValueArguments(NSArray *arguments, NSUInteger *cursor, BOOL allowCompositeTypes, BOOL *didUseAddOperation) {
@@ -1090,7 +1012,7 @@ id DefaultsParseValueArguments(NSArray *arguments, NSUInteger *cursor, BOOL allo
         NSMutableArray *arrayValue;
 
         if (!allowCompositeTypes) {
-            NSLog(@"Cannot nest composite types (arrays and dictionaries); exiting");
+            DefaultsError(@"Cannot nest composite types (arrays and dictionaries); exiting");
             exit(1);
         }
         if (didUseAddOperation != NULL) {
@@ -1107,7 +1029,7 @@ id DefaultsParseValueArguments(NSArray *arguments, NSUInteger *cursor, BOOL allo
         NSMutableDictionary *dictionaryValue;
 
         if (!allowCompositeTypes) {
-            NSLog(@"Cannot nest composite types (arrays and dictionaries); exiting");
+            DefaultsError(@"Cannot nest composite types (arrays and dictionaries); exiting");
             exit(1);
         }
         if (didUseAddOperation != NULL) {
@@ -1124,11 +1046,11 @@ id DefaultsParseValueArguments(NSArray *arguments, NSUInteger *cursor, BOOL allo
 
             key = DefaultsParseValueArguments(arguments, cursor, NO, NULL);
             if (![key isKindOfClass:[NSString class]]) {
-                NSLog(@"Dictionary keys must be strings");
+                DefaultsError(@"Dictionary keys must be strings");
                 exit(1);
             }
             if (*cursor >= argumentCount) {
-                NSLog(@"Key %@ lacks a corresponding value", key);
+                DefaultsError(@"Key %@ lacks a corresponding value", key);
                 exit(1);
             }
             [dictionaryValue setObject:DefaultsParseValueArguments(arguments, cursor, NO, NULL) forKey:key];
@@ -1160,17 +1082,22 @@ int main(void) {
         }
 
         if (argumentCount == 2 && [[arguments objectAtIndex:1] isEqual:@"printHostIdentifier"]) {
-            puts([(__bridge NSString *)_CFXPreferencesGetByHostIdentifierString() UTF8String]);
+            // The guest preference store uses this identifier for the ByHost suffix.
+            puts("00000000-0000-0000-0000-000000000000");
             return 0;
         }
 
+        BOOL verbose = [arguments[cursor] isEqual:@"-verbose"];
+        if (verbose) cursor++;
         host = DefaultsCopyHostFromArguments(arguments, &cursor);
         if (cursor == argumentCount || host == NULL) {
             DefaultsPrintUsageAndExit();
         }
 
-        _CFPrefsSetSynchronizeIsSynchronous(true);
-        _CFPrefSetInvalidPropertyListDeletionEnabled(false);
+        if ([arguments[cursor] isEqual:@"-container"]) {
+            DefaultsError(@"Application containers are unavailable.");
+            return 1;
+        }
 
         command = [[arguments objectAtIndex:cursor] uppercaseString];
         cursor += 1;
@@ -1196,6 +1123,11 @@ int main(void) {
         user = DefaultsCopyUserForDomain(&domain);
         effectiveHost = (host == kCFPreferencesAnyHost && user == kCFPreferencesAnyUser) ? kCFPreferencesCurrentHost : host;
 
+        if (verbose) {
+            fprintf(stderr, "Domain:       %s\nUser:         %s\nHost:         %s\n",
+                    [(__bridge NSString *)domain UTF8String], [(__bridge NSString *)user UTF8String],
+                    [(__bridge NSString *)effectiveHost UTF8String]);
+        }
         if ([command isEqual:@"READ"]) {
             DefaultsHandleRead(effectiveHost, domain, user, arguments, cursor);
         }
@@ -1208,7 +1140,7 @@ int main(void) {
         if ([command isEqual:@"RENAME"]) {
             DefaultsHandleRename(effectiveHost, domain, user, arguments, cursor);
         }
-        if ([command isEqual:@"DELETE"] || [command isEqual:@"REMOVE"]) {
+        if ([command isEqual:@"DELETE"] || [command isEqual:@"DELETE-ALL"] || [command isEqual:@"REMOVE"]) {
             DefaultsHandleDelete(effectiveHost, domain, user, arguments, cursor);
         }
         if ([command isEqual:@"IMPORT"]) {
