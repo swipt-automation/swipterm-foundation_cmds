@@ -25,7 +25,7 @@ static const char DefaultsUsageText[] =
     "Command line interface to a user's defaults.\n"
     "Syntax:\n"
     "\n"
-    "'defaults' [-verbose] [-currentHost | -host <hostname>] followed by one of the following:\n"
+    "'defaults' [-verbose] [-currentHost | -host <hostname>] [-container <container identifier>] followed by one of the following:\n"
     "\n"
     "  read                                 shows all defaults\n"
     "  read <domain>                        shows defaults for given domain\n"
@@ -40,7 +40,8 @@ static const char DefaultsUsageText[] =
     "\n"
     "  delete <domain>                      deletes domain\n"
     "  delete <domain> <key>                deletes key in domain\n"
-    "  delete-all <domain> [key]            deletes domain or key in this container\n"
+    "  delete-all <domain>                  deletes the domain from all containers\n"
+    "  delete-all <domain> Key>             deletes key in domain from all containers\n"
     "\n"
     "  import <domain> <path to plist>      writes the plist at path to domain\n"
     "  import <domain> -                    writes a plist from stdin to domain\n"
@@ -110,7 +111,9 @@ static BOOL DefaultsExists(CFStringRef domain, CFStringRef user, CFStringRef hos
     NSString *name = (__bridge NSString *)domain;
     if ([name hasPrefix:@"/"]) {
         NSString *path = [name hasSuffix:@".plist"] ? name : [name stringByAppendingString:@".plist"];
-        return [NSFileManager.defaultManager fileExistsAtPath:path];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        id propertyList = data ? [NSPropertyListSerialization propertyListWithData:data options:0 format:NULL error:NULL] : nil;
+        return [propertyList isKindOfClass:NSDictionary.class];
     }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -411,11 +414,7 @@ void DefaultsHandleRead(CFStringRef host, CFTypeRef domain, CFStringRef user, NS
     CFStringRef resolvedDomain;
     CFPropertyListRef value;
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
 
     if (arguments.count == cursor) {
         value = CFPreferencesCopyMultiple(NULL, resolvedDomain, user, host);
@@ -444,11 +443,7 @@ void DefaultsHandleReadType(CFStringRef host, CFTypeRef domain, CFStringRef user
     CFPropertyListRef value;
     CFTypeID valueType;
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
     if (arguments.count == cursor) {
         DefaultsPrintUsageAndExit();
     }
@@ -497,11 +492,7 @@ void DefaultsHandleWrite(CFStringRef host, CFTypeRef domain, CFStringRef user, N
     BOOL didUseAddOperation;
     id existingValue;
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
     argumentCount = arguments.count;
     if (argumentCount == cursor) {
         DefaultsPrintUsageAndExit();
@@ -573,11 +564,7 @@ void DefaultsHandleRename(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     CFPropertyListRef value;
     CFStringRef writeDomain;
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
     if (arguments.count != cursor + 2) {
         DefaultsPrintUsageAndExit();
     }
@@ -605,14 +592,9 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     NSArray *searchList;
     BOOL changed;
     NSString *key;
-    CFTypeRef searchDomain;
 
     if (arguments.count == cursor) {
-        searchDomain = domain;
-        if ([(__bridge NSString *)searchDomain hasPrefix:@"/"]) {
-            searchDomain = (__bridge CFTypeRef)[(__bridge NSString *)searchDomain stringByResolvingSymlinksInPath];
-        }
-        searchList = [NSArray arrayWithObject:(__bridge id)searchDomain];
+        searchList = [NSArray arrayWithObject:(__bridge id)domain];
         changed = NO;
         for (NSString *resolvedDomain in searchList) {
             CFArrayRef keys;
@@ -632,11 +614,7 @@ void DefaultsHandleDelete(CFStringRef host, CFTypeRef domain, CFStringRef user, 
         }
 
         key = [arguments objectAtIndex:cursor];
-        searchDomain = domain;
-        if ([(__bridge NSString *)searchDomain hasPrefix:@"/"]) {
-            searchDomain = (__bridge CFTypeRef)[(__bridge NSString *)searchDomain stringByResolvingSymlinksInPath];
-        }
-        searchList = [NSArray arrayWithObject:(__bridge id)searchDomain];
+        searchList = [NSArray arrayWithObject:(__bridge id)domain];
         changed = NO;
         for (NSString *resolvedDomain in searchList) {
             CFPropertyListRef value;
@@ -695,11 +673,7 @@ BOOL DefaultsHandleImport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
         exit(1);
     }
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
     DefaultsSet(resolvedDomain, user, host, propertyList, nil);
     return YES;
 }
@@ -711,11 +685,7 @@ void DefaultsHandleExport(CFStringRef host, CFTypeRef domain, CFStringRef user, 
     NSError *error;
     NSData *data;
 
-    domain = (__bridge CFTypeRef)((__bridge NSString *)domain);
-    if ([(__bridge NSString *)domain hasPrefix:@"/"]) {
-        domain = (__bridge CFTypeRef)[(__bridge NSString *)domain stringByResolvingSymlinksInPath];
-    }
-    resolvedDomain = (__bridge CFStringRef)[[NSArray arrayWithObject:(__bridge id)domain] objectAtIndex:0];
+    resolvedDomain = (CFStringRef)domain;
     if (arguments.count == cursor) {
         DefaultsError(@"\nNeed a path to write to");
         exit(1);
@@ -1095,7 +1065,10 @@ int main(void) {
         }
 
         if ([arguments[cursor] isEqual:@"-container"]) {
-            DefaultsError(@"Application containers are unavailable.");
+            if (cursor + 1 == argumentCount) {
+                DefaultsPrintUsageAndExit();
+            }
+            DefaultsError(@"Could not find container with identifier '%@'", arguments[cursor + 1]);
             return 1;
         }
 
